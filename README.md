@@ -36,7 +36,7 @@ The Module adds the command `spl06` to `ramfs`:
 
 ```cpp
 // SPI
-SPL06(LibXR::SPI& spi, LibXR::RamFS& ramfs,
+SPL06(LibXR::SPI& spi, LibXR::GPIO& cs, LibXR::RamFS& ramfs,
       const char* data_topic_name = "spl06_data",
       uint32_t sample_period_ms = 50,
       size_t task_stack_depth = 1024);
@@ -50,7 +50,8 @@ SPL06(LibXR::I2C& i2c, LibXR::RamFS& ramfs, uint8_t dev_addr = 0x77,
 
 依赖：
 
-- `spi`：选中 SPL06 的 SPI 设备句柄（SPI 重载）。
+- `spi`：连接 SPL06 的 SPI 总线（SPI 重载）。
+- `cs`：SPL06 的片选 GPIO，低电平有效（SPI 重载）。
 - `i2c`：连接 SPL06 的 I2C 总线（I2C 重载）。
 - `ramfs`：接收 `spl06` 命令的 RamFS。
 
@@ -63,7 +64,8 @@ SPL06(LibXR::I2C& i2c, LibXR::RamFS& ramfs, uint8_t dev_addr = 0x77,
 
 Dependencies:
 
-- `spi`: the SPI device handle that selects the SPL06 (SPI overload).
+- `spi`: the SPI bus connected to the SPL06 (SPI overload).
+- `cs`: the active-low chip-select GPIO for the SPL06 (SPI overload).
 - `i2c`: the I2C bus connected to the SPL06 (I2C overload).
 - `ramfs`: the RamFS that receives the `spl06` command.
 
@@ -86,9 +88,9 @@ Configuration parameters:
 
 ## 5. 配置示例 / Configuration Example
 
-`xrobot instance add xrobot-org/SPL06` 写入的实例，`spi` 与 `ramfs` 填写为 BSP 通过 `XR_REGISTER`（硬件注册）注册的名称：
+`xrobot instance add xrobot-org/SPL06` 写入的实例，`spi`、`cs` 与 `ramfs` 填写为 BSP 通过 `XR_REGISTER`（硬件注册）注册的名称：
 
-An instance written by `xrobot instance add xrobot-org/SPL06`, with `spi` and `ramfs` set to names registered by the BSP with `XR_REGISTER` (Registration):
+An instance written by `xrobot instance add xrobot-org/SPL06`, with `spi`, `cs` and `ramfs` set to names registered by the BSP with `XR_REGISTER` (Registration):
 
 ```yaml
 modules:
@@ -96,6 +98,7 @@ modules:
     id: spl06_0
     args:
       - spi: spl06_spi
+      - cs: spl06_cs
       - ramfs: ramfs
       - data_topic_name: "spl06_data"
       - sample_period_ms: 50
