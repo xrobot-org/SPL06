@@ -8,12 +8,14 @@ depends: []
 // clang-format on
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
+#include <variant>
 
+#include "gpio.hpp"
 #include "i2c.hpp"
 #include "libxr_def.hpp"
 #include "logger.hpp"
@@ -64,8 +66,10 @@ class SPL06
    *        Construct SPL06: configure the SPI, check the product ID, read the calibration
    *        coefficients, start continuous measurement and create the sampling thread.
    *
-   * @param spi 选中 SPL06 的 SPI 设备句柄。
-   *            SPI device handle that selects the SPL06.
+   * @param spi SPL06 所在的 SPI 总线。
+   *            SPI bus connected to the SPL06.
+   * @param cs SPL06 的片选 GPIO（低电平有效）。
+   *           Chip-select GPIO for the SPL06 (active low).
    * @param ramfs 接收 `spl06` 命令的 RamFS。
    *              RamFS that receives the `spl06` command.
    * @param data_topic_name 数据 Topic 名称。
@@ -75,22 +79,27 @@ class SPL06
    * @param task_stack_depth 采样线程栈深。
    *                         Stack depth of the sampling thread.
    */
-  SPL06(LibXR::SPI& spi, LibXR::RamFS& ramfs,
+  SPL06(LibXR::SPI& spi, LibXR::GPIO& cs, LibXR::RamFS& ramfs,
         const char* data_topic_name = "spl06_data",
         uint32_t sample_period_ms = 50, size_t task_stack_depth = 1024)
       : sample_period_ms_(sample_period_ms),
         topic_(LibXR::Topic::CreateTopic<Data>(data_topic_name)),
-        spi_(std::addressof(spi)),
-        op_spi_(sem_bus_),
+        bus_(std::in_place_type<SpiOps>, spi, cs),
         cmd_file_(LibXR::RamFS::CreateFile("spl06", CommandFunc, this))
   {
     ramfs.Add(cmd_file_);
 
-    [[maybe_unused]] const auto ans =
-        spi_->SetConfig({.clock_polarity = LibXR::SPI::ClockPolarity::HIGH,
+    cs.Write(true);
+    {
+      auto& ops = std::get<SpiOps>(bus_);
+      [[maybe_unused]] auto guard = ops.lock();
+      ASSERT(guard.Error() == LibXR::ErrorCode::OK);
+      [[maybe_unused]] const auto ans =
+          spi.SetConfig({.clock_polarity = LibXR::SPI::ClockPolarity::HIGH,
                          .clock_phase = LibXR::SPI::ClockPhase::EDGE_2,
                          .prescaler = LibXR::SPI::Prescaler::DIV_4});
-    ASSERT(ans == LibXR::ErrorCode::OK);
+      ASSERT(ans == LibXR::ErrorCode::OK);
+    }
 
     InitSensor(task_stack_depth);
   }
@@ -119,8 +128,7 @@ class SPL06
       : dev_addr_(dev_addr),
         sample_period_ms_(sample_period_ms),
         topic_(LibXR::Topic::CreateTopic<Data>(data_topic_name)),
-        i2c_(std::addressof(i2c)),
-        op_spi_(sem_bus_),
+        bus_(std::in_place_type<I2cOps>, i2c, dev_addr),
         cmd_file_(LibXR::RamFS::CreateFile("spl06", CommandFunc, this))
   {
     ramfs.Add(cmd_file_);
@@ -163,7 +171,7 @@ class SPL06
     }
     ASSERT(chip_id_ == 0x10);
 
-    if (i2c_ != nullptr)
+    if (std::holds_alternative<I2cOps>(bus_))
     {
       WriteReg(REG_RESET, 0x09);
       LibXR::Thread::Sleep(50);
@@ -189,48 +197,48 @@ class SPL06
                    LibXR::Thread::Priority::HIGH);
   }
 
+  static constexpr uint32_t kSpiTimeoutMs = 20U;
+  static constexpr uint32_t kI2cTimeoutMs = 50U;
+
   void WriteReg(uint8_t reg, uint8_t value)
   {
-    if (spi_ != nullptr)
+    if (auto* spi = std::get_if<SpiOps>(&bus_))
     {
-      spi_->MemWrite(reg, value, op_spi_);
+      const uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7Fu), value};
+      [[maybe_unused]] const auto ec =
+          spi->rw(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx)));
     }
     else
     {
-      LibXR::WriteOperation op(sem_bus_, 50);
-      i2c_->MemWrite(dev_addr_, reg, LibXR::ConstRawData(&value, 1), op,
-                     LibXR::I2C::MemAddrLength::BYTE_8);
+      auto& i2c = std::get<I2cOps>(bus_);
+      [[maybe_unused]] const auto ec = i2c.mem_write(
+          reg, LibXR::ConstRawData(&value, 1), LibXR::I2C::MemAddrLength::BYTE_8);
     }
   }
 
-  uint8_t ReadReg(uint8_t reg)
+  uint8_t ReadReg(uint8_t reg, bool* ok = nullptr)
   {
+    if (auto* spi = std::get_if<SpiOps>(&bus_))
+    {
+      const uint8_t tx[2] = {static_cast<uint8_t>(reg | 0x80u), 0x00u};
+      uint8_t rx[2] = {};
+      const auto ec =
+          spi->rw(LibXR::RawData(rx, sizeof(rx)), LibXR::ConstRawData(tx, sizeof(tx)));
+      if (ok != nullptr)
+      {
+        *ok = (ec == LibXR::ErrorCode::OK);
+      }
+      return ec == LibXR::ErrorCode::OK ? rx[1] : 0u;
+    }
     uint8_t value = 0;
-    if (spi_ != nullptr)
+    auto& i2c = std::get<I2cOps>(bus_);
+    const auto ec =
+        i2c.mem_read(reg, LibXR::RawData(&value, 1U), LibXR::I2C::MemAddrLength::BYTE_8);
+    if (ok != nullptr)
     {
-      spi_->MemRead(reg, {&value, 1}, op_spi_);
+      *ok = (ec == LibXR::ErrorCode::OK);
     }
-    else
-    {
-      LibXR::ReadOperation op(sem_bus_, 50);
-      i2c_->MemRead(dev_addr_, reg, LibXR::RawData(&value, 1), op,
-                    LibXR::I2C::MemAddrLength::BYTE_8);
-    }
-    return value;
-  }
-
-  void ReadRegs(uint8_t reg, uint8_t* data, size_t size)
-  {
-    if (spi_ != nullptr)
-    {
-      spi_->MemRead(reg, {data, size}, op_spi_);
-    }
-    else
-    {
-      LibXR::ReadOperation op(sem_bus_, 50);
-      i2c_->MemRead(dev_addr_, reg, LibXR::RawData(data, size), op,
-                    LibXR::I2C::MemAddrLength::BYTE_8);
-    }
+    return ec == LibXR::ErrorCode::OK ? value : 0u;
   }
 
   static int32_t SignExtend12(uint32_t value)
@@ -367,23 +375,37 @@ class SPL06
 
   void StartContinuous(uint8_t mode) { WriteReg(REG_MEAS_CFG, mode + 4); }
 
-  int32_t ReadRawPressure()
+  int32_t ReadRawPressure(bool* ok = nullptr)
   {
     uint8_t raw[3] = {0};
+    bool b0 = false;
+    bool b1 = false;
+    bool b2 = false;
     // Each byte is read with its own SPI register transaction.
-    raw[0] = ReadReg(REG_PSR_B2 + 0);
-    raw[1] = ReadReg(REG_PSR_B2 + 1);
-    raw[2] = ReadReg(REG_PSR_B2 + 2);
+    raw[0] = ReadReg(REG_PSR_B2 + 0, &b0);
+    raw[1] = ReadReg(REG_PSR_B2 + 1, &b1);
+    raw[2] = ReadReg(REG_PSR_B2 + 2, &b2);
+    if (ok != nullptr)
+    {
+      *ok = b0 && b1 && b2;
+    }
     return SignExtend24((static_cast<uint32_t>(raw[0]) << 16) |
                         (static_cast<uint32_t>(raw[1]) << 8) | raw[2]);
   }
 
-  int32_t ReadRawTemperature()
+  int32_t ReadRawTemperature(bool* ok = nullptr)
   {
     uint8_t raw[3] = {0};
-    raw[0] = ReadReg(REG_TMP_B2 + 0);
-    raw[1] = ReadReg(REG_TMP_B2 + 1);
-    raw[2] = ReadReg(REG_TMP_B2 + 2);
+    bool b0 = false;
+    bool b1 = false;
+    bool b2 = false;
+    raw[0] = ReadReg(REG_TMP_B2 + 0, &b0);
+    raw[1] = ReadReg(REG_TMP_B2 + 1, &b1);
+    raw[2] = ReadReg(REG_TMP_B2 + 2, &b2);
+    if (ok != nullptr)
+    {
+      *ok = b0 && b1 && b2;
+    }
     return SignExtend24((static_cast<uint32_t>(raw[0]) << 16) |
                         (static_cast<uint32_t>(raw[1]) << 8) | raw[2]);
   }
@@ -409,23 +431,39 @@ class SPL06
            t_sc * static_cast<float>(calibration_.c01) + qua3;
   }
 
-  void Update()
+  bool Update()
   {
-    int32_t raw_temperature = ReadRawTemperature();
-    int32_t raw_pressure = ReadRawPressure();
+    bool temp_ok = false;
+    bool pres_ok = false;
+    const int32_t raw_temperature = ReadRawTemperature(&temp_ok);
+    const int32_t raw_pressure = ReadRawPressure(&pres_ok);
+    if (!temp_ok || !pres_ok)
+    {
+      return false;
+    }
     data_.temperature_c = CalculateTemperature(raw_temperature);
     data_.pressure_pa = CalculatePressure(raw_pressure, raw_temperature);
     float alt_3 = (101400.0f - data_.pressure_pa) / 1000.0f;
     data_.height_cm =
         0.82f * alt_3 * alt_3 * alt_3 + 9.0f * (101400.0f - data_.pressure_pa);
+    return true;
   }
 
   static void ThreadFunc(SPL06* spl06)
   {
+    bool read_failed = false;
     while (true)
     {
-      spl06->Update();
-      spl06->topic_.Publish(spl06->data_);
+      if (spl06->Update())
+      {
+        read_failed = false;
+        spl06->topic_.Publish(spl06->data_);
+      }
+      else if (!read_failed)
+      {
+        read_failed = true;
+        XR_LOG_WARN("SPL06: bus read failed.");
+      }
       LibXR::Thread::Sleep(spl06->sample_period_ms_);
     }
   }
@@ -469,10 +507,34 @@ class SPL06
   Calibration calibration_;
   Data data_;
   LibXR::Topic topic_;
-  LibXR::SPI* spi_ = nullptr;
-  LibXR::I2C* i2c_ = nullptr;
-  LibXR::Semaphore sem_bus_;
-  LibXR::SPI::OperationRW op_spi_;
+  struct SpiOps
+  {
+    LibXR::SPIDevice dev;
+    LibXR::Sync<&LibXR::BusDevice::Lock> lock;
+    LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> rw;
+    SpiOps(LibXR::SPI& spi, LibXR::GPIO& cs)
+        : dev(spi.RegisterDevice(&cs, false)),
+          lock(LibXR::MakeSync(dev.Lock)),
+          rw(LibXR::MakeSync(dev.ReadAndWrite,
+                             std::chrono::milliseconds{kSpiTimeoutMs}))
+    {
+    }
+  };
+  struct I2cOps
+  {
+    LibXR::I2CDevice dev;
+    LibXR::SyncTimed<&LibXR::I2CDevice::MemRead> mem_read;
+    LibXR::SyncTimed<&LibXR::I2CDevice::MemWrite> mem_write;
+    I2cOps(LibXR::I2C& i2c, uint8_t dev_addr)
+        : dev(i2c.RegisterDevice(dev_addr)),
+          mem_read(
+              LibXR::MakeSync(dev.MemRead, std::chrono::milliseconds{kI2cTimeoutMs})),
+          mem_write(
+              LibXR::MakeSync(dev.MemWrite, std::chrono::milliseconds{kI2cTimeoutMs}))
+    {
+    }
+  };
+  std::variant<SpiOps, I2cOps> bus_;
   LibXR::RamFS::File cmd_file_;
   LibXR::Thread thread_;
 };
